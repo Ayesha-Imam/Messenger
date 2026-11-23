@@ -4,6 +4,7 @@ import aiomysql
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 from utils.database import get_pool, init_db
+from utils.websocket import manager
 import traceback
 
 router = APIRouter()
@@ -67,8 +68,11 @@ async def get_users(request: RepositoryRequest):
 
     - company_name  → used to scope users to this repository
     - username → the identifier used throughout the messenger
-    - status        → '1' = online, '0' = offline (managed by WebSocket connect/disconnect)
     - enabled       → '1' = active account
+
+    `online` comes from the live WebSocket connections, not the `status`
+    column: the column is left at 1 for anyone connected when the server
+    stops or crashes, so it can't be trusted after a restart.
 
     Licensed users are named-licence users with one of MESSENGER_ROLES, plus
     concurrent users: members of any pool with one of those roles that still has
@@ -108,7 +112,6 @@ async def get_users(request: RepositoryRequest):
                     SELECT
                         u.id,
                         u.username,
-                        u.status,
                         u.image
                     FROM users u
                     WHERE u.enabled = '1'
@@ -129,7 +132,7 @@ async def get_users(request: RepositoryRequest):
             {
                 "id": str(u["id"]),
                 "fullName": u["username"],
-                "online": u["status"] == 1,
+                "online": manager.is_online(request.repository_id, u["id"]),
                 "image": u["image"],
             }
             for u in users

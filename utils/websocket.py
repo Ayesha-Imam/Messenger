@@ -28,6 +28,8 @@ class ConnectionManager:
                 return row[0] if row else None
 
     async def _set_status(self, repository_id: str, user_id: int, status: int):
+        # Mirrors presence into users.status for anything else reading the
+        # table. The messenger itself trusts active_sockets (see is_online).
         from utils.database import get_pool
         try:
             pool = await get_pool(repository_id)
@@ -87,6 +89,7 @@ class ConnectionManager:
     async def resolve_username_to_id(self, username: str, repository_id: str) -> Optional[int]:
         return await self.resolve_user_id(username, repository_id)
 
+    # In-memory, so this is only correct with a single worker (gunicorn_conf.py).
     def is_online(self, repository_id: str, user_id: int) -> bool:
         return (repository_id, user_id) in self.active_sockets
 
