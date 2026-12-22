@@ -14,7 +14,7 @@ what the user can see. Questions and answers are stored per user in the reposito
 Stream events, one JSON object per "data:" line:
     {"type": "tool", "tool": "list_objects"}   the agent is looking something up
     {"type": "delta", "text": "..."}           the next piece of text; drop what came before a "tool"
-    {"type": "done", "message": {...}}         the saved answer
+    {"type": "done", "message": {...}}         the saved answer, with the tokens it used
     {"type": "stopped"} | {"type": "error", "message": "..."}
 
 An answer belongs to the server, not to the request: closing the panel does not stop it, and it is
@@ -111,7 +111,7 @@ async def _messages(pool, conversation_id: int, limit: int) -> list[dict]:
         async with conn.cursor(aiomysql.DictCursor) as cur:
             await cur.execute(
                 """
-                SELECT id, role, content, created_at FROM ai_messages
+                SELECT id, role, content, input_tokens, output_tokens, created_at FROM ai_messages
                 WHERE  conversation_id = %s ORDER BY id DESC LIMIT %s
                 """,
                 (conversation_id, limit),
@@ -121,8 +121,11 @@ async def _messages(pool, conversation_id: int, limit: int) -> list[dict]:
 
 
 def _message_json(row: dict) -> dict:
-    return {"id": row["id"], "role": row["role"], "content": row["content"],
-            "created_at": row["created_at"].isoformat()}
+    message = {"id": row["id"], "role": row["role"], "content": row["content"],
+               "created_at": row["created_at"].isoformat()}
+    if row.get("input_tokens") is not None:  # answers only: what the run that wrote it used
+        message["tokens"] = {"input": row["input_tokens"], "output": row.get("output_tokens") or 0}
+    return message
 
 
 async def _save_message(pool, conversation_id: int, role: str, content: str,
@@ -139,7 +142,8 @@ async def _save_message(pool, conversation_id: int, role: str, content: str,
                 (conversation_id, role, content, input_tokens, output_tokens, now),
             )
             message_id = cur.lastrowid
-    return _message_json({"id": message_id, "role": role, "content": content, "created_at": now})
+    return _message_json({"id": message_id, "role": role, "content": content, "created_at": now,
+                          "input_tokens": input_tokens, "output_tokens": output_tokens})
 
 
 async def _new_conversation(pool, user_id: int) -> int:
