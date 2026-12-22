@@ -30,6 +30,8 @@ from typing import Any, Dict, Optional, Set
 from fastapi import APIRouter, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
+from routes.ai_routes import forget_agent
+
 router = APIRouter()
 
 KNOWN_EVENT_TYPES = {
@@ -41,6 +43,9 @@ KNOWN_EVENT_TYPES = {
     "deployment_missed",
     "backup_restored",
 }
+
+# Events after which the repository's metamodel may differ, so the AI assistant re-reads it.
+METAMODEL_CHANGING_EVENTS = {"deployment_completed", "backup_restored"}
 
 
 class SystemEventHub:
@@ -139,6 +144,9 @@ async def publish_deployment_event(
         raise HTTPException(status_code=400, detail=f"Unknown event type: {event_type}")
     if not body.repo.strip():
         raise HTTPException(status_code=400, detail="repo is required")
+
+    if event_type in METAMODEL_CHANGING_EVENTS:
+        forget_agent(body.repo)
 
     delivered = await hub.broadcast(body.repo, body.event)
     logging.info(f"📣 {event_type} for repo '{body.repo}' delivered to {delivered} browser(s)")

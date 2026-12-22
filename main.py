@@ -22,6 +22,7 @@ from routes.chat_routes import router as chat_router
 from routes.group_routes import router as group_router
 from routes.doc_editor_routes.collab import router as doc_collab_router
 from routes.system_updates_routes.deployment_events import router as event_router
+from routes.ai_routes import router as ai_router
 
 
 app = FastAPI(title="Enterprise Messenger API")
@@ -398,6 +399,7 @@ async def health_check(repo: str = Query(..., description="Repository ID to test
 app.include_router(user_router, prefix="/api/users")
 app.include_router(chat_router, prefix="/api/chat")
 app.include_router(group_router, prefix="/api/groups")
+app.include_router(ai_router, prefix="/api/ai")
 app.include_router(doc_collab_router)  # websocket router for Document Editor module
 app.include_router(event_router)
 

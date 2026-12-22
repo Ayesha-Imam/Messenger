@@ -124,6 +124,30 @@ _CREATE_TABLES_SQL = [
         FOREIGN KEY (group_id) REFERENCES messenger_groups(id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
     """,
+    # AI assistant: each user's conversations with it, and their questions and answers.
+    """
+    CREATE TABLE IF NOT EXISTS ai_conversations (
+        id          BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        user_id     int(11)  NOT NULL,
+        created_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_aic_user (user_id),
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS ai_messages (
+        id               BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        conversation_id  BIGINT UNSIGNED NOT NULL,
+        role             ENUM('user','assistant') NOT NULL,
+        content          MEDIUMTEXT NOT NULL,
+        input_tokens     INT UNSIGNED DEFAULT NULL,
+        output_tokens    INT UNSIGNED DEFAULT NULL,
+        created_at       DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_aim_conv (conversation_id),
+        INDEX idx_aim_created (created_at),
+        FOREIGN KEY (conversation_id) REFERENCES ai_conversations(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    """,
 ]
 
 # Columns added after the tables first shipped. CREATE TABLE IF NOT EXISTS
