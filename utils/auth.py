@@ -4,7 +4,7 @@ Who is calling, and for which repository.
 The Enterprise (Java) app issues a short-lived JWT after login (GET /rest/messenger/token) and the
 browser sends it as "Authorization: Bearer <token>". It is signed with MESSENGER_JWT_SECRET (HS256),
 the same value in both apps' .env files, and carries: sub = username, repo = repository id,
-role = Enterprise role, exp.
+role = the role the user logged in with, exp.
 
 Nothing else the client sends about its identity is trusted: username and repo always come from
 the token. Without MESSENGER_JWT_SECRET every authenticated endpoint refuses (503), so a
