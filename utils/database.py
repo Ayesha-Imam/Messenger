@@ -141,7 +141,9 @@ _CREATE_TABLES_SQL = [
         role             ENUM('user','assistant') NOT NULL,
         content          MEDIUMTEXT NOT NULL,
         input_tokens     INT UNSIGNED DEFAULT NULL,
+        cached_input_tokens INT UNSIGNED DEFAULT NULL,
         output_tokens    INT UNSIGNED DEFAULT NULL,
+        cost_usd         DECIMAL(10,6) DEFAULT NULL,
         created_at       DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
         INDEX idx_aim_conv (conversation_id),
         INDEX idx_aim_created (created_at),
@@ -155,7 +157,7 @@ _CREATE_TABLES_SQL = [
 # backfill runs only in the call that adds the column: messages that existed
 # before receipts were tracked are treated as delivered and read, otherwise
 # every user would suddenly see their entire history as unread.
-#   (table, column, ADD COLUMN ddl, backfill sql)
+#   (table, column, ADD COLUMN ddl, backfill sql or None)
 _COLUMN_MIGRATIONS = [
     (
         "private_messages",
@@ -178,6 +180,19 @@ _COLUMN_MIGRATIONS = [
         SET    mem.last_read_message_id = COALESCE(
                    (SELECT MAX(gm.id) FROM group_messages gm WHERE gm.group_id = mem.group_id), 0)
         """,
+    ),
+    # AI answers saved before the cost was tracked keep showing their tokens without a cost.
+    (
+        "ai_messages",
+        "cached_input_tokens",
+        "ALTER TABLE ai_messages ADD COLUMN cached_input_tokens INT UNSIGNED DEFAULT NULL AFTER input_tokens",
+        None,
+    ),
+    (
+        "ai_messages",
+        "cost_usd",
+        "ALTER TABLE ai_messages ADD COLUMN cost_usd DECIMAL(10,6) DEFAULT NULL AFTER output_tokens",
+        None,
     ),
 ]
 
@@ -202,7 +217,8 @@ async def _apply_column_migrations(cur):
             if e.args and e.args[0] == _MYSQL_DUPLICATE_COLUMN:
                 continue
             raise
-        await cur.execute(backfill_sql)
+        if backfill_sql:
+            await cur.execute(backfill_sql)
         logging.info(f"✅ Added column {table}.{column}")
 
 

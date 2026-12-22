@@ -6,7 +6,8 @@ The browser calls these routes with the Enterprise-issued messenger token (utils
 what the user can see. Questions and answers are stored per user in the repository's database
 (ai_conversations, ai_messages).
 
-    GET  /api/ai/conversation    the user's latest conversation and its messages
+    GET  /api/ai/conversations   the user's earlier conversations, most recently used first
+    GET  /api/ai/conversation    a conversation and its messages: ?conversation_id=, else the latest
     POST /api/ai/conversation    start a new conversation
     POST /api/ai/ask             ask a question; the answer streams back as server-sent events
     POST /api/ai/stop            stop the answer being written
@@ -14,7 +15,7 @@ what the user can see. Questions and answers are stored per user in the reposito
 Stream events, one JSON object per "data:" line:
     {"type": "tool", "tool": "list_objects"}   the agent is looking something up
     {"type": "delta", "text": "..."}           the next piece of text; drop what came before a "tool"
-    {"type": "done", "message": {...}}         the saved answer, with the tokens it used
+    {"type": "done", "message": {...}}         the saved answer, with the tokens it used and their cost
     {"type": "stopped"} | {"type": "error", "message": "..."}
 
 An answer belongs to the server, not to the request: closing the panel does not stop it, and it is
@@ -22,8 +23,9 @@ saved and shown when the conversation is opened again. One answer per user at a 
 answers and the per-repository agents are kept in this process's memory, like the messenger's
 sockets, so this needs a single worker (gunicorn_conf.py).
 
-Configuration (.env): OPENAI_API_KEY, EAXEE_API_BASE_URL, optional OPENAI_MODEL and
-AI_DAILY_QUESTION_LIMIT.
+Configuration (.env): OPENAI_API_KEY, EAXEE_API_BASE_URL, optional OPENAI_MODEL,
+AI_DAILY_QUESTION_LIMIT, and AI_PRICE_INPUT, AI_PRICE_CACHED_INPUT, AI_PRICE_OUTPUT (the model's USD
+prices per million tokens; without all three, answers show tokens but no cost).
 """
 
 import asyncio
@@ -33,12 +35,14 @@ import os
 import time
 from collections import defaultdict
 from datetime import datetime
+from decimal import Decimal
 from typing import Optional
 
 import aiomysql
 from agents import Agent
 from agents.exceptions import MaxTurnsExceeded
-from eaxee_agent import EaxeeAccess, EaxeeError, Finished, TextDelta, ToolStarted, ask, build_agent
+from eaxee_agent import (DeployedMetamodel, EaxeeAccess, EaxeeError, Finished, TextDelta, ToolStarted, ask,
+                         build_agent, deployed_metamodel)
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
@@ -51,11 +55,24 @@ router = APIRouter()
 
 HISTORY_MESSAGES = 20          # earlier questions and answers sent with a question
 SHOWN_MESSAGES = 200           # messages returned when a conversation is opened
+LISTED_CONVERSATIONS = 50      # earlier conversations offered to reopen
 MAX_QUESTION_CHARS = 4000
 ANSWER_TIMEOUT_SECONDS = 240   # well inside the token's remaining life (renewed 5 minutes early)
-AGENT_MAX_AGE_SECONDS = 3600   # re-read the metamodel at least hourly, even without an event
 KEEP_ALIVE_SECONDS = 15        # so proxies don't close a stream while the agent is busy
 DAILY_QUESTION_LIMIT = int(os.getenv("AI_DAILY_QUESTION_LIMIT", "50"))
+
+
+def _price(name: str) -> Optional[float]:
+    """A USD-per-million-tokens price from .env, or None when it is not set (no cost is shown then)."""
+    value = os.getenv(name, "").strip()
+    try:
+        return float(value) if value else None
+    except ValueError:
+        logging.warning(f"⚠️ {name} is not a number; AI answers will show no cost")
+        return None
+
+
+PRICES = (_price("AI_PRICE_INPUT"), _price("AI_PRICE_CACHED_INPUT"), _price("AI_PRICE_OUTPUT"))
 
 RunKey = tuple[str, int]  # (repository, user id)
 
@@ -66,34 +83,28 @@ class AskIn(BaseModel):
 
 
 # ── Agents, one per repository ───────────────────────────────────────────────
-# Building one reads the repository's metamodel, so it is reused by every user of that repository
-# until the metamodel may have changed.
+# Building one reads the repository's metamodel, so it is reused by every user of that repository.
+# Before each question EAXEE reports the deployed metamodel (EEATool.published_metamodel: id, name,
+# version and when it was deployed); when that differs from what the agent was built from, a new agent
+# is built. It is read before the build, so a deployment during a build leaves the older value on the
+# new agent and the next question builds again: an agent is never kept past a deployment.
 
-_agents: dict[str, tuple[Agent, float]] = {}  # repository -> (agent, built at)
+_agents: dict[str, tuple[Agent, DeployedMetamodel]] = {}  # repository -> (agent, deployed metamodel it was built from)
 _agent_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
-# Bumped by forget_agent, so an agent whose build started before a deployment isn't kept.
-_metamodel_versions: defaultdict[str, int] = defaultdict(int)
 
 
 async def _agent_for(user: Principal) -> Agent:
     key = user.repo.lower()
+    access = EaxeeAccess(token=user.token)
+    deployed = await deployed_metamodel(access)
     async with _agent_locks[key]:  # several first questions at once build it only once
         cached = _agents.get(key)
-        if cached is None or time.monotonic() - cached[1] > AGENT_MAX_AGE_SECONDS:
-            version = _metamodel_versions[key]
-            agent = await build_agent(EaxeeAccess(token=user.token))
-            if version != _metamodel_versions[key]:  # deployed while reading: answer, but don't keep it
-                return agent
-            cached = (agent, time.monotonic())
+        if cached is None or cached[1] != deployed:
+            logging.info(f"🔄 AI assistant reading metamodel {deployed.name} v{deployed.version} "
+                         f"(deployed {deployed.deployed_on}) of repo {user.repo}")
+            cached = (await build_agent(access), deployed)
             _agents[key] = cached
         return cached[0]
-
-
-def forget_agent(repo: str) -> None:
-    """The repository's metamodel may have changed (deployment, backup restored): rebuild on next use."""
-    key = repo.lower()
-    _metamodel_versions[key] += 1
-    _agents.pop(key, None)
 
 
 # ── Database ─────────────────────────────────────────────────────────────────
@@ -111,7 +122,8 @@ async def _messages(pool, conversation_id: int, limit: int) -> list[dict]:
         async with conn.cursor(aiomysql.DictCursor) as cur:
             await cur.execute(
                 """
-                SELECT id, role, content, input_tokens, output_tokens, created_at FROM ai_messages
+                SELECT id, role, content, input_tokens, cached_input_tokens, output_tokens, cost_usd, created_at
+                FROM   ai_messages
                 WHERE  conversation_id = %s ORDER BY id DESC LIMIT %s
                 """,
                 (conversation_id, limit),
@@ -124,26 +136,46 @@ def _message_json(row: dict) -> dict:
     message = {"id": row["id"], "role": row["role"], "content": row["content"],
                "created_at": row["created_at"].isoformat()}
     if row.get("input_tokens") is not None:  # answers only: what the run that wrote it used
-        message["tokens"] = {"input": row["input_tokens"], "output": row.get("output_tokens") or 0}
+        # cached is None for answers saved before it was tracked
+        message["tokens"] = {"input": row["input_tokens"], "cached": row.get("cached_input_tokens"),
+                             "output": row.get("output_tokens") or 0}
+    if row.get("cost_usd") is not None:
+        message["cost"] = float(row["cost_usd"])
     return message
 
 
+def _cost(finished: Finished) -> Optional[Decimal]:
+    """What the answer cost in USD at the configured prices; cached input is billed at its own price."""
+    if None in PRICES:
+        return None
+    input_price, cached_price, output_price = PRICES
+    cached = finished.cached_input_tokens
+    usd = ((finished.input_tokens - cached) * input_price + cached * cached_price
+           + finished.output_tokens * output_price) / 1_000_000
+    return Decimal(f"{usd:.6f}")
+
+
 async def _save_message(pool, conversation_id: int, role: str, content: str,
-                        input_tokens: Optional[int] = None, output_tokens: Optional[int] = None) -> dict:
-    now = datetime.now()
+                        finished: Optional[Finished] = None) -> dict:
+    """Saves a question, or an answer with the tokens and cost of the run that wrote it."""
+    row = {"role": role, "content": content, "created_at": datetime.now(),
+           "input_tokens": finished and finished.input_tokens,
+           "cached_input_tokens": finished and finished.cached_input_tokens,
+           "output_tokens": finished and finished.output_tokens,
+           "cost_usd": finished and _cost(finished)}
     async with pool.acquire() as conn:
         async with conn.cursor() as cur:
             await cur.execute(
                 """
-                INSERT INTO ai_messages
-                    (conversation_id, role, content, input_tokens, output_tokens, created_at)
-                VALUES (%s, %s, %s, %s, %s, %s)
+                INSERT INTO ai_messages (conversation_id, role, content, input_tokens, cached_input_tokens,
+                                         output_tokens, cost_usd, created_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
                 """,
-                (conversation_id, role, content, input_tokens, output_tokens, now),
+                (conversation_id, row["role"], row["content"], row["input_tokens"], row["cached_input_tokens"],
+                 row["output_tokens"], row["cost_usd"], row["created_at"]),
             )
-            message_id = cur.lastrowid
-    return _message_json({"id": message_id, "role": role, "content": content, "created_at": now,
-                          "input_tokens": input_tokens, "output_tokens": output_tokens})
+            row["id"] = cur.lastrowid
+    return _message_json(row)
 
 
 async def _new_conversation(pool, user_id: int) -> int:
@@ -157,11 +189,44 @@ async def _new_conversation(pool, user_id: int) -> int:
 
 
 async def _latest_conversation_id(pool, user_id: int) -> Optional[int]:
+    """The conversation the user used last: the newest message, or a newer chat that is still empty."""
     async with pool.acquire() as conn:
         async with conn.cursor() as cur:
-            await cur.execute("SELECT MAX(id) FROM ai_conversations WHERE user_id = %s", (user_id,))
-            (conversation_id,) = await cur.fetchone()
-            return conversation_id
+            await cur.execute(
+                """
+                SELECT   c.id FROM ai_conversations c
+                LEFT JOIN ai_messages m ON m.conversation_id = c.id
+                WHERE    c.user_id = %s
+                GROUP BY c.id, c.created_at
+                ORDER BY GREATEST(c.created_at, COALESCE(MAX(m.created_at), c.created_at)) DESC, c.id DESC
+                LIMIT 1
+                """,
+                (user_id,),
+            )
+            row = await cur.fetchone()
+            return row[0] if row else None
+
+
+async def _conversations(pool, user_id: int, limit: int) -> list[dict]:
+    """The user's conversations that have messages, most recently used first, titled by their first question."""
+    async with pool.acquire() as conn:
+        async with conn.cursor(aiomysql.DictCursor) as cur:
+            await cur.execute(
+                """
+                SELECT   c.id, MAX(m.created_at) AS last_used,
+                         (SELECT LEFT(f.content, 100) FROM ai_messages f
+                          WHERE  f.conversation_id = c.id ORDER BY f.id LIMIT 1) AS title
+                FROM     ai_conversations c
+                JOIN     ai_messages m ON m.conversation_id = c.id
+                WHERE    c.user_id = %s
+                GROUP BY c.id
+                ORDER BY last_used DESC, c.id DESC
+                LIMIT    %s
+                """,
+                (user_id, limit),
+            )
+            rows = await cur.fetchall()
+    return [{"id": row["id"], "title": row["title"], "last_used": row["last_used"].isoformat()} for row in rows]
 
 
 async def _owns_conversation(pool, user_id: int, conversation_id: int) -> bool:
@@ -214,8 +279,7 @@ async def _answer(user: Principal, user_id: int, conversation_id: int, history: 
                     finished = event
 
         pool = await get_pool(user.repo)
-        message = await _save_message(pool, conversation_id, "assistant", finished.answer,
-                                      finished.input_tokens, finished.output_tokens)
+        message = await _save_message(pool, conversation_id, "assistant", finished.answer, finished)
         events.put_nowait({"type": "done", "message": message})
         logging.info(
             f"🤖 AI answer for id={user_id} (repo: {user.repo}): {time.monotonic() - started:.1f}s, "
@@ -253,12 +317,23 @@ async def _stream(events: asyncio.Queue):
 
 # ── Routes ───────────────────────────────────────────────────────────────────
 
+@router.get("/conversations")
+async def list_conversations(user: Principal = Depends(current_user)):
+    """The user's earlier conversations to reopen: [{id, title (the first question), last_used}]."""
+    user_id = await _user_id(user)
+    return await _conversations(await get_pool(user.repo), user_id, LISTED_CONVERSATIONS)
+
+
 @router.get("/conversation")
-async def latest_conversation(user: Principal = Depends(current_user)):
-    """The user's latest conversation, started if there is none. answering: an answer is still running."""
+async def open_conversation(conversation_id: Optional[int] = None, user: Principal = Depends(current_user)):
+    """The conversation asked for, else the one used last (started if there is none), with its messages.
+    answering: an answer of this user is still running."""
     user_id = await _user_id(user)
     pool = await get_pool(user.repo)
-    conversation_id = await _latest_conversation_id(pool, user_id) or await _new_conversation(pool, user_id)
+    if conversation_id is None:
+        conversation_id = await _latest_conversation_id(pool, user_id) or await _new_conversation(pool, user_id)
+    elif not await _owns_conversation(pool, user_id, conversation_id):
+        raise HTTPException(status_code=404, detail="Conversation not found")
     return {
         "conversation_id": conversation_id,
         "messages": await _messages(pool, conversation_id, SHOWN_MESSAGES),
