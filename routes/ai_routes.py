@@ -4,13 +4,21 @@ EAXEE Assistant: the AI chat in the messenger.
 The browser calls these routes with the Enterprise-issued messenger token (utils/auth.py). The agent
 (the eaxee-agent package) answers by reading EAXEE's /rest/ai with that same token, so it only sees
 what the user can see. Questions and answers are stored per user in the repository's database
-(ai_conversations, ai_messages).
+(ai_chat_groups, ai_conversations, ai_messages). A user only ever sees and changes their own.
 
-    GET  /api/ai/conversations   the user's earlier conversations, most recently used first
-    GET  /api/ai/conversation    a conversation and its messages: ?conversation_id=, else the latest
-    POST /api/ai/conversation    start a new conversation
-    POST /api/ai/ask             ask a question; the answer streams back as server-sent events
-    POST /api/ai/stop            stop the answer being written
+    GET    /api/ai/conversations        the user's chat groups and earlier conversations
+    GET    /api/ai/conversation         a conversation and its messages: ?conversation_id=, else the latest
+    POST   /api/ai/conversation         a blank conversation, in a group when {"group_id"} is given: the
+                                        user's empty one there if any, else a new one
+    PATCH  /api/ai/conversations/{id}   move a conversation into a group, or out of it with null
+    DELETE /api/ai/conversations/{id}   delete a conversation and its messages
+    POST   /api/ai/groups               create a chat group
+    PATCH  /api/ai/groups/{id}          rename a chat group
+    DELETE /api/ai/groups/{id}          delete a chat group with all its conversations
+    POST   /api/ai/ask                  ask a question; the answer streams back as server-sent events
+    POST   /api/ai/stop                 stop the answer being written
+
+Nothing can be deleted while one of the user's answers is running, since it is saved when it ends.
 
 Stream events, one JSON object per "data:" line:
     {"type": "tool", "tool": "list_objects"}   the agent is looking something up
@@ -36,7 +44,7 @@ import time
 from collections import defaultdict
 from datetime import datetime
 from decimal import Decimal
-from typing import Optional
+from typing import Annotated, Optional
 
 import aiomysql
 from agents import Agent
@@ -45,7 +53,7 @@ from eaxee_agent import (DeployedMetamodel, EaxeeAccess, EaxeeError, Finished, T
                          build_agent, deployed_metamodel)
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
 
 from utils.auth import Principal, current_user
 from utils.database import get_pool, init_db
@@ -55,8 +63,9 @@ router = APIRouter()
 
 HISTORY_MESSAGES = 20          # earlier questions and answers sent with a question
 SHOWN_MESSAGES = 200           # messages returned when a conversation is opened
-LISTED_CONVERSATIONS = 50      # earlier conversations offered to reopen
+LISTED_CONVERSATIONS = 500     # earlier conversations offered to reopen, across all groups
 MAX_QUESTION_CHARS = 4000
+GROUP_NAME_CHARS = 100         # ai_chat_groups.name
 ANSWER_TIMEOUT_SECONDS = 240   # well inside the token's remaining life (renewed 5 minutes early)
 KEEP_ALIVE_SECONDS = 15        # so proxies don't close a stream while the agent is busy
 DAILY_QUESTION_LIMIT = int(os.getenv("AI_DAILY_QUESTION_LIMIT", "50"))
@@ -80,6 +89,15 @@ RunKey = tuple[str, int]  # (repository, user id)
 class AskIn(BaseModel):
     conversation_id: int
     question: str = Field(min_length=1, max_length=MAX_QUESTION_CHARS)
+
+
+class GroupIn(BaseModel):
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=GROUP_NAME_CHARS)]
+
+
+class InGroupIn(BaseModel):
+    """Which group a conversation goes in; null for none."""
+    group_id: Optional[int] = None
 
 
 # ── Agents, one per repository ───────────────────────────────────────────────
@@ -178,14 +196,37 @@ async def _save_message(pool, conversation_id: int, role: str, content: str,
     return _message_json(row)
 
 
-async def _new_conversation(pool, user_id: int) -> int:
+async def _write(pool, sql: str, args: tuple) -> tuple[int, int]:
+    """Runs one INSERT, UPDATE or DELETE; returns (rows affected, new row id)."""
+    async with pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            affected = await cur.execute(sql, args)
+            return affected, cur.lastrowid
+
+
+async def _blank_conversation(pool, user_id: int, group_id: Optional[int] = None) -> int:
+    """A conversation with no messages yet in the group (or in none): the user's existing one, else a
+    new one. Empty chats are listed as untitled, so reusing one keeps "New chat" from piling them up."""
     async with pool.acquire() as conn:
         async with conn.cursor() as cur:
             await cur.execute(
-                "INSERT INTO ai_conversations (user_id, created_at) VALUES (%s, %s)",
-                (user_id, datetime.now()),
+                """
+                SELECT c.id FROM ai_conversations c
+                WHERE  c.user_id = %s AND c.group_id <=> %s
+                  AND  NOT EXISTS (SELECT 1 FROM ai_messages m WHERE m.conversation_id = c.id)
+                ORDER BY c.id DESC LIMIT 1
+                """,
+                (user_id, group_id),
             )
-            return cur.lastrowid
+            row = await cur.fetchone()
+    if row:
+        return row[0]
+    _, conversation_id = await _write(
+        pool,
+        "INSERT INTO ai_conversations (user_id, group_id, created_at) VALUES (%s, %s, %s)",
+        (user_id, group_id, datetime.now()),
+    )
+    return conversation_id
 
 
 async def _latest_conversation_id(pool, user_id: int) -> Optional[int]:
@@ -208,35 +249,62 @@ async def _latest_conversation_id(pool, user_id: int) -> Optional[int]:
 
 
 async def _conversations(pool, user_id: int, limit: int) -> list[dict]:
-    """The user's conversations that have messages, most recently used first, titled by their first question."""
+    """The user's conversations, most recently used first, titled by their first question. One with no
+    messages yet has no title (null) and was last used when it was started."""
     async with pool.acquire() as conn:
         async with conn.cursor(aiomysql.DictCursor) as cur:
             await cur.execute(
                 """
-                SELECT   c.id, MAX(m.created_at) AS last_used,
+                SELECT   c.id, c.group_id, COALESCE(MAX(m.created_at), c.created_at) AS last_used,
                          (SELECT LEFT(f.content, 100) FROM ai_messages f
                           WHERE  f.conversation_id = c.id ORDER BY f.id LIMIT 1) AS title
                 FROM     ai_conversations c
-                JOIN     ai_messages m ON m.conversation_id = c.id
+                LEFT JOIN ai_messages m ON m.conversation_id = c.id
                 WHERE    c.user_id = %s
-                GROUP BY c.id
+                GROUP BY c.id, c.group_id, c.created_at
                 ORDER BY last_used DESC, c.id DESC
                 LIMIT    %s
                 """,
                 (user_id, limit),
             )
             rows = await cur.fetchall()
-    return [{"id": row["id"], "title": row["title"], "last_used": row["last_used"].isoformat()} for row in rows]
+    return [{"id": row["id"], "group_id": row["group_id"], "title": row["title"],
+             "last_used": row["last_used"].isoformat()} for row in rows]
+
+
+async def _groups(pool, user_id: int) -> list[dict]:
+    """The user's chat groups by name, including those with no conversations yet."""
+    async with pool.acquire() as conn:
+        async with conn.cursor(aiomysql.DictCursor) as cur:
+            await cur.execute(
+                "SELECT id, name FROM ai_chat_groups WHERE user_id = %s ORDER BY name, id",
+                (user_id,),
+            )
+            return list(await cur.fetchall())
+
+
+_OWNS_SQL = {
+    "conversation": "SELECT 1 FROM ai_conversations WHERE id = %s AND user_id = %s",
+    "group": "SELECT 1 FROM ai_chat_groups WHERE id = %s AND user_id = %s",
+}
+
+
+async def _owns(pool, kind: str, user_id: int, row_id: int) -> bool:
+    """Whether the user's conversation or chat group with this id exists."""
+    async with pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute(_OWNS_SQL[kind], (row_id, user_id))
+            return await cur.fetchone() is not None
 
 
 async def _owns_conversation(pool, user_id: int, conversation_id: int) -> bool:
-    async with pool.acquire() as conn:
-        async with conn.cursor() as cur:
-            await cur.execute(
-                "SELECT 1 FROM ai_conversations WHERE id = %s AND user_id = %s",
-                (conversation_id, user_id),
-            )
-            return await cur.fetchone() is not None
+    return await _owns(pool, "conversation", user_id, conversation_id)
+
+
+async def _require_group(pool, user_id: int, group_id: Optional[int]) -> None:
+    """404 unless the group is the user's; no group (None) is always fine."""
+    if group_id is not None and not await _owns(pool, "group", user_id, group_id):
+        raise HTTPException(status_code=404, detail="Group not found")
 
 
 async def _questions_today(pool, user_id: int) -> int:
@@ -319,9 +387,12 @@ async def _stream(events: asyncio.Queue):
 
 @router.get("/conversations")
 async def list_conversations(user: Principal = Depends(current_user)):
-    """The user's earlier conversations to reopen: [{id, title (the first question), last_used}]."""
+    """The user's chat groups and earlier conversations to reopen:
+    {"groups": [{id, name}], "conversations": [{id, group_id (null: in no group), title (the first question; null while empty), last_used}]}."""
     user_id = await _user_id(user)
-    return await _conversations(await get_pool(user.repo), user_id, LISTED_CONVERSATIONS)
+    pool = await get_pool(user.repo)
+    return {"groups": await _groups(pool, user_id),
+            "conversations": await _conversations(pool, user_id, LISTED_CONVERSATIONS)}
 
 
 @router.get("/conversation")
@@ -331,7 +402,7 @@ async def open_conversation(conversation_id: Optional[int] = None, user: Princip
     user_id = await _user_id(user)
     pool = await get_pool(user.repo)
     if conversation_id is None:
-        conversation_id = await _latest_conversation_id(pool, user_id) or await _new_conversation(pool, user_id)
+        conversation_id = await _latest_conversation_id(pool, user_id) or await _blank_conversation(pool, user_id)
     elif not await _owns_conversation(pool, user_id, conversation_id):
         raise HTTPException(status_code=404, detail="Conversation not found")
     return {
@@ -342,10 +413,73 @@ async def open_conversation(conversation_id: Optional[int] = None, user: Princip
 
 
 @router.post("/conversation")
-async def start_conversation(user: Principal = Depends(current_user)):
+async def start_conversation(body: Optional[InGroupIn] = None, user: Principal = Depends(current_user)):
     user_id = await _user_id(user)
     pool = await get_pool(user.repo)
-    return {"conversation_id": await _new_conversation(pool, user_id), "messages": [], "answering": False}
+    group_id = body.group_id if body else None
+    await _require_group(pool, user_id, group_id)
+    return {"conversation_id": await _blank_conversation(pool, user_id, group_id), "messages": [], "answering": False}
+
+
+def _refuse_while_answering(user: Principal, user_id: int) -> None:
+    """A running answer is saved into its conversation when it ends, so nothing is deleted under it."""
+    if (user.repo.lower(), user_id) in _running:
+        raise HTTPException(status_code=409, detail="Wait for the answer to finish, then try again")
+
+
+@router.patch("/conversations/{conversation_id}")
+async def move_conversation(conversation_id: int, body: InGroupIn, user: Principal = Depends(current_user)):
+    user_id = await _user_id(user)
+    pool = await get_pool(user.repo)
+    if not await _owns_conversation(pool, user_id, conversation_id):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    await _require_group(pool, user_id, body.group_id)
+    await _write(pool, "UPDATE ai_conversations SET group_id = %s WHERE id = %s AND user_id = %s",
+                 (body.group_id, conversation_id, user_id))
+    return {"id": conversation_id, "group_id": body.group_id}
+
+
+@router.delete("/conversations/{conversation_id}")
+async def delete_conversation(conversation_id: int, user: Principal = Depends(current_user)):
+    user_id = await _user_id(user)
+    _refuse_while_answering(user, user_id)
+    deleted, _ = await _write(await get_pool(user.repo),  # its messages go with it (ON DELETE CASCADE)
+                              "DELETE FROM ai_conversations WHERE id = %s AND user_id = %s",
+                              (conversation_id, user_id))
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return {"deleted": conversation_id}
+
+
+@router.post("/groups")
+async def create_group(body: GroupIn, user: Principal = Depends(current_user)):
+    user_id = await _user_id(user)
+    _, group_id = await _write(await get_pool(user.repo),
+                               "INSERT INTO ai_chat_groups (user_id, name, created_at) VALUES (%s, %s, %s)",
+                               (user_id, body.name, datetime.now()))
+    return {"id": group_id, "name": body.name}
+
+
+@router.patch("/groups/{group_id}")
+async def rename_group(group_id: int, body: GroupIn, user: Principal = Depends(current_user)):
+    user_id = await _user_id(user)
+    pool = await get_pool(user.repo)
+    await _require_group(pool, user_id, group_id)
+    await _write(pool, "UPDATE ai_chat_groups SET name = %s WHERE id = %s AND user_id = %s",
+                 (body.name, group_id, user_id))
+    return {"id": group_id, "name": body.name}
+
+
+@router.delete("/groups/{group_id}")
+async def delete_group(group_id: int, user: Principal = Depends(current_user)):
+    user_id = await _user_id(user)
+    _refuse_while_answering(user, user_id)
+    deleted, _ = await _write(await get_pool(user.repo),  # its conversations and their messages go with it
+                              "DELETE FROM ai_chat_groups WHERE id = %s AND user_id = %s",
+                              (group_id, user_id))
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Group not found")
+    return {"deleted": group_id}
 
 
 @router.post("/ask")

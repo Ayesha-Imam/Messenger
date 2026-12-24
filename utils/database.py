@@ -124,14 +124,28 @@ _CREATE_TABLES_SQL = [
         FOREIGN KEY (group_id) REFERENCES messenger_groups(id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
     """,
-    # AI assistant: each user's conversations with it, and their questions and answers.
+    # AI assistant: each user's chat groups, conversations with it, and their questions and answers.
+    # Deleting a group deletes its conversations, and deleting a conversation deletes its messages.
+    """
+    CREATE TABLE IF NOT EXISTS ai_chat_groups (
+        id          BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        user_id     int(11)      NOT NULL,
+        name        VARCHAR(100) NOT NULL,
+        created_at  DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        INDEX idx_aicg_user (user_id),
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
+    """,
     """
     CREATE TABLE IF NOT EXISTS ai_conversations (
         id          BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
         user_id     int(11)  NOT NULL,
+        group_id    BIGINT UNSIGNED DEFAULT NULL,
         created_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
         INDEX idx_aic_user (user_id),
-        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        INDEX idx_aic_group (group_id),
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+        FOREIGN KEY (group_id) REFERENCES ai_chat_groups(id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4
     """,
     """
@@ -192,6 +206,14 @@ _COLUMN_MIGRATIONS = [
         "ai_messages",
         "cost_usd",
         "ALTER TABLE ai_messages ADD COLUMN cost_usd DECIMAL(10,6) DEFAULT NULL AFTER output_tokens",
+        None,
+    ),
+    (
+        "ai_conversations",
+        "group_id",
+        "ALTER TABLE ai_conversations ADD COLUMN group_id BIGINT UNSIGNED DEFAULT NULL AFTER user_id,"
+        " ADD INDEX idx_aic_group (group_id),"
+        " ADD FOREIGN KEY (group_id) REFERENCES ai_chat_groups(id) ON DELETE CASCADE",
         None,
     ),
 ]
