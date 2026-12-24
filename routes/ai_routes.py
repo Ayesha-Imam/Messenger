@@ -7,7 +7,7 @@ what the user can see. Questions and answers are stored per user in the reposito
 (ai_chat_groups, ai_conversations, ai_messages). A user only ever sees and changes their own.
 
     GET    /api/ai/conversations        the user's chat groups and earlier conversations
-    GET    /api/ai/conversation         a conversation and its messages: ?conversation_id=, else the latest
+    GET    /api/ai/conversation         a conversation, its architecture and messages: ?conversation_id=, else the latest
     POST   /api/ai/conversation         a blank conversation, in a group when {"group_id"} is given: the
                                         user's empty one there if any, else a new one
     PATCH  /api/ai/conversations/{id}   move a conversation into a group, or out of it with null
@@ -19,6 +19,10 @@ what the user can see. Questions and answers are stored per user in the reposito
     POST   /api/ai/stop                 stop the answer being written
 
 Nothing can be deleted while one of the user's answers is running, since it is saved when it ends.
+
+Each conversation is about one architecture, and the agent only looks up objects in it. The first
+question names it ({"architecture_id"}); from then on it is fixed, and a conversation whose
+architecture was deleted can still be read but takes no more questions.
 
 Stream events, one JSON object per "data:" line:
     {"type": "tool", "tool": "list_objects"}   the agent is looking something up
@@ -49,8 +53,8 @@ from typing import Annotated, Optional
 import aiomysql
 from agents import Agent
 from agents.exceptions import MaxTurnsExceeded
-from eaxee_agent import (DeployedMetamodel, EaxeeAccess, EaxeeError, Finished, TextDelta, ToolStarted, ask,
-                         build_agent, deployed_metamodel)
+from eaxee_agent import (Architecture, DeployedMetamodel, EaxeeAccess, EaxeeError, Finished, TextDelta,
+                         ToolStarted, ask, build_agent, deployed_metamodel, find_architecture)
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, StringConstraints
@@ -66,6 +70,7 @@ SHOWN_MESSAGES = 200           # messages returned when a conversation is opened
 LISTED_CONVERSATIONS = 500     # earlier conversations offered to reopen, across all groups
 MAX_QUESTION_CHARS = 4000
 GROUP_NAME_CHARS = 100         # ai_chat_groups.name
+ARCHITECTURE_ID_CHARS = 64     # ai_conversations.architecture_id
 ANSWER_TIMEOUT_SECONDS = 240   # well inside the token's remaining life (renewed 5 minutes early)
 KEEP_ALIVE_SECONDS = 15        # so proxies don't close a stream while the agent is busy
 DAILY_QUESTION_LIMIT = int(os.getenv("AI_DAILY_QUESTION_LIMIT", "50"))
@@ -89,6 +94,8 @@ RunKey = tuple[str, int]  # (repository, user id)
 class AskIn(BaseModel):
     conversation_id: int
     question: str = Field(min_length=1, max_length=MAX_QUESTION_CHARS)
+    # needed for a conversation's first question; later ones may repeat it
+    architecture_id: Optional[str] = Field(default=None, max_length=ARCHITECTURE_ID_CHARS, pattern=r"^\w+$")
 
 
 class GroupIn(BaseModel):
@@ -255,21 +262,21 @@ async def _conversations(pool, user_id: int, limit: int) -> list[dict]:
         async with conn.cursor(aiomysql.DictCursor) as cur:
             await cur.execute(
                 """
-                SELECT   c.id, c.group_id, COALESCE(MAX(m.created_at), c.created_at) AS last_used,
+                SELECT   c.id, c.group_id, c.architecture_id, COALESCE(MAX(m.created_at), c.created_at) AS last_used,
                          (SELECT LEFT(f.content, 100) FROM ai_messages f
                           WHERE  f.conversation_id = c.id ORDER BY f.id LIMIT 1) AS title
                 FROM     ai_conversations c
                 LEFT JOIN ai_messages m ON m.conversation_id = c.id
                 WHERE    c.user_id = %s
-                GROUP BY c.id, c.group_id, c.created_at
+                GROUP BY c.id, c.group_id, c.architecture_id, c.created_at
                 ORDER BY last_used DESC, c.id DESC
                 LIMIT    %s
                 """,
                 (user_id, limit),
             )
             rows = await cur.fetchall()
-    return [{"id": row["id"], "group_id": row["group_id"], "title": row["title"],
-             "last_used": row["last_used"].isoformat()} for row in rows]
+    return [{"id": row["id"], "group_id": row["group_id"], "architecture_id": row["architecture_id"],
+             "title": row["title"], "last_used": row["last_used"].isoformat()} for row in rows]
 
 
 async def _groups(pool, user_id: int) -> list[dict]:
@@ -301,6 +308,38 @@ async def _owns_conversation(pool, user_id: int, conversation_id: int) -> bool:
     return await _owns(pool, "conversation", user_id, conversation_id)
 
 
+async def _conversation_architecture(pool, user_id: int, conversation_id: int) -> Optional[str]:
+    """The id of the architecture the user's conversation is about; None until its first question.
+    404 when the user has no such conversation."""
+    async with pool.acquire() as conn:
+        async with conn.cursor() as cur:
+            await cur.execute("SELECT architecture_id FROM ai_conversations WHERE id = %s AND user_id = %s",
+                              (conversation_id, user_id))
+            row = await cur.fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return row[0]
+
+
+async def _chat_architecture(user: Principal, chosen: Optional[str], requested: Optional[str]) -> Architecture:
+    """The architecture a question runs in: the conversation's (chosen), else the one the first question
+    names (requested). Checked with EAXEE each time, since an architecture can be deleted."""
+    if chosen and requested and requested != chosen:
+        raise HTTPException(status_code=409, detail="A chat's architecture can't change after its first question")
+    architecture_id = chosen or requested
+    if not architecture_id:
+        raise HTTPException(status_code=422, detail="Select an architecture first")
+    try:
+        architecture = await find_architecture(EaxeeAccess(token=user.token), architecture_id)
+    except EaxeeError:
+        logging.exception(f"❌ AI could not read architectures for repo {user.repo}")
+        raise HTTPException(status_code=503, detail="EAXEE data can't be read right now. Please try again later.")
+    if architecture is None:
+        raise HTTPException(status_code=409 if chosen else 422,
+                            detail="This architecture no longer exists" if chosen else "Architecture not found")
+    return architecture
+
+
 async def _require_group(pool, user_id: int, group_id: Optional[int]) -> None:
     """404 unless the group is the user's; no group (None) is always fine."""
     if group_id is not None and not await _owns(pool, "group", user_id, group_id):
@@ -330,15 +369,15 @@ async def _questions_today(pool, user_id: int) -> int:
 _running: dict[RunKey, Optional[asyncio.Task]] = {}
 
 
-async def _answer(user: Principal, user_id: int, conversation_id: int, history: list[dict],
-                  question: str, events: asyncio.Queue) -> None:
+async def _answer(user: Principal, user_id: int, conversation_id: int, architecture: Architecture,
+                  history: list[dict], question: str, events: asyncio.Queue) -> None:
     """Runs the agent, forwards its progress to `events`, and saves the answer. Ends `events` with None."""
     started = time.monotonic()
     try:
         agent = await _agent_for(user)
         finished: Optional[Finished] = None
         async with asyncio.timeout(ANSWER_TIMEOUT_SECONDS):
-            async for event in ask(agent, EaxeeAccess(token=user.token), history, question):
+            async for event in ask(agent, EaxeeAccess(user.token, architecture), history, question):
                 if isinstance(event, ToolStarted):
                     events.put_nowait({"type": "tool", "tool": event.tool})
                 elif isinstance(event, TextDelta):
@@ -388,7 +427,8 @@ async def _stream(events: asyncio.Queue):
 @router.get("/conversations")
 async def list_conversations(user: Principal = Depends(current_user)):
     """The user's chat groups and earlier conversations to reopen:
-    {"groups": [{id, name}], "conversations": [{id, group_id (null: in no group), title (the first question; null while empty), last_used}]}."""
+    {"groups": [{id, name}], "conversations": [{id, group_id (null: in no group), architecture_id (null while
+    empty), title (the first question; null while empty), last_used}]}."""
     user_id = await _user_id(user)
     pool = await get_pool(user.repo)
     return {"groups": await _groups(pool, user_id),
@@ -403,10 +443,9 @@ async def open_conversation(conversation_id: Optional[int] = None, user: Princip
     pool = await get_pool(user.repo)
     if conversation_id is None:
         conversation_id = await _latest_conversation_id(pool, user_id) or await _blank_conversation(pool, user_id)
-    elif not await _owns_conversation(pool, user_id, conversation_id):
-        raise HTTPException(status_code=404, detail="Conversation not found")
     return {
         "conversation_id": conversation_id,
+        "architecture_id": await _conversation_architecture(pool, user_id, conversation_id),
         "messages": await _messages(pool, conversation_id, SHOWN_MESSAGES),
         "answering": (user.repo.lower(), user_id) in _running,
     }
@@ -418,7 +457,8 @@ async def start_conversation(body: Optional[InGroupIn] = None, user: Principal =
     pool = await get_pool(user.repo)
     group_id = body.group_id if body else None
     await _require_group(pool, user_id, group_id)
-    return {"conversation_id": await _blank_conversation(pool, user_id, group_id), "messages": [], "answering": False}
+    return {"conversation_id": await _blank_conversation(pool, user_id, group_id), "architecture_id": None,
+            "messages": [], "answering": False}
 
 
 def _refuse_while_answering(user: Principal, user_id: int) -> None:
@@ -496,17 +536,21 @@ async def ask_question(body: AskIn, user: Principal = Depends(current_user)):
 
     try:
         pool = await get_pool(user.repo)
-        if not await _owns_conversation(pool, user_id, body.conversation_id):
-            raise HTTPException(status_code=404, detail="Conversation not found")
+        chosen = await _conversation_architecture(pool, user_id, body.conversation_id)
         if await _questions_today(pool, user_id) >= DAILY_QUESTION_LIMIT:
             raise HTTPException(status_code=429, detail=f"Daily limit of {DAILY_QUESTION_LIMIT} questions reached")
+        architecture = await _chat_architecture(user, chosen, body.architecture_id)
+        if chosen is None:  # the first question fixes the conversation's architecture
+            await _write(pool, "UPDATE ai_conversations SET architecture_id = %s WHERE id = %s AND user_id = %s",
+                         (architecture.id, body.conversation_id, user_id))
 
         history = [{"role": m["role"], "content": m["content"]}
                    for m in await _messages(pool, body.conversation_id, HISTORY_MESSAGES)]
         await _save_message(pool, body.conversation_id, "user", question)
 
         events: asyncio.Queue = asyncio.Queue()
-        task = asyncio.create_task(_answer(user, user_id, body.conversation_id, history, question, events))
+        task = asyncio.create_task(_answer(user, user_id, body.conversation_id, architecture, history, question,
+                                           events))
         _running[key] = task
         task.add_done_callback(lambda _: _running.pop(key, None))
     except BaseException:

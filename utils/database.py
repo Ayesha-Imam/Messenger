@@ -126,6 +126,8 @@ _CREATE_TABLES_SQL = [
     """,
     # AI assistant: each user's chat groups, conversations with it, and their questions and answers.
     # Deleting a group deletes its conversations, and deleting a conversation deletes its messages.
+    # A conversation is about one EAXEE architecture (EEATool.architecture_table id), set by its first
+    # question; it stays null while the conversation is empty.
     """
     CREATE TABLE IF NOT EXISTS ai_chat_groups (
         id          BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
@@ -141,6 +143,7 @@ _CREATE_TABLES_SQL = [
         id          BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
         user_id     int(11)  NOT NULL,
         group_id    BIGINT UNSIGNED DEFAULT NULL,
+        architecture_id VARCHAR(64) DEFAULT NULL,
         created_at  DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
         INDEX idx_aic_user (user_id),
         INDEX idx_aic_group (group_id),
@@ -215,6 +218,17 @@ _COLUMN_MIGRATIONS = [
         " ADD INDEX idx_aic_group (group_id),"
         " ADD FOREIGN KEY (group_id) REFERENCES ai_chat_groups(id) ON DELETE CASCADE",
         None,
+    ),
+    # Conversations from before each one had an architecture were about ARCH_2. Empty ones stay null:
+    # their architecture is chosen with their first question.
+    (
+        "ai_conversations",
+        "architecture_id",
+        "ALTER TABLE ai_conversations ADD COLUMN architecture_id VARCHAR(64) DEFAULT NULL AFTER group_id",
+        """
+        UPDATE ai_conversations c SET c.architecture_id = 'ARCH_2'
+        WHERE  EXISTS (SELECT 1 FROM ai_messages m WHERE m.conversation_id = c.id)
+        """,
     ),
 ]
 
