@@ -75,6 +75,8 @@ async def download_file(file_name: str):
 #   "delivered_receipt"          {by}: `by` connected and received your pending messages
 #   "read_receipt"               {by}: `by` read your messages
 #   "conversation_read"          {chat_with | group_id}: you read it in another tab
+#   "group_updated"              {group_id}: renamed or members changed (also sent to removed members)
+#   "group_deleted"              {group_id}
 #   "error"
 
 @app.websocket("/api/ws/{username}")
@@ -326,6 +328,18 @@ async def _handle_chat_message(repo: str, user_id: int, username: str, websocket
                     return
 
                 await cur.execute(
+                    "SELECT member_id FROM group_members WHERE group_id = %s",
+                    (group["id"],),
+                )
+                member_rows = await cur.fetchall()
+
+                # They may have been removed while the chat was open.
+                if user_id not in {row["member_id"] for row in member_rows}:
+                    await send_error("You are not a member of this group.")
+                    logging.info(f"⚠️ Non-member '{username}' tried to post to group {group_id}")
+                    return
+
+                await cur.execute(
                     """
                     INSERT INTO group_messages
                         (sender_id, group_id, content, file_name, file_url, timestamp)
@@ -334,12 +348,6 @@ async def _handle_chat_message(repo: str, user_id: int, username: str, websocket
                     (user_id, group["id"], content, file_name, file_url, now),
                 )
                 message_id = cur.lastrowid
-
-                await cur.execute(
-                    "SELECT member_id FROM group_members WHERE group_id = %s",
-                    (group["id"],),
-                )
-                member_rows = await cur.fetchall()
 
         payload = json.dumps({
             "type": "group_message",

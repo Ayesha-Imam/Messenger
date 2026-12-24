@@ -10,6 +10,12 @@ class GroupCreateRequest(BaseModel):
     group_type: Literal["normal", "broadcast"] = "normal"
 
 
+class GroupUpdateRequest(BaseModel):
+    username: str = Field(..., min_length=1)  # who is making the change
+    name: str = Field(..., min_length=3)
+    members: List[str]
+
+
 class Group(GroupCreateRequest):
     id: Optional[int] = None
     created_at: datetime = Field(default_factory=datetime.now)
